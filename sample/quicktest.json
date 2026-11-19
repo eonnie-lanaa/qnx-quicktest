@@ -1,0 +1,6 @@
+{
+  "binary": "quicktest-sample",
+  "sources": ["quicktest-sample.c"],
+  "arch": "x86_64",
+  "timeout": 120
+}

@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""qnx-quicktest — one-command cross-compile, boot and test loop for QNX 8.0.
+
+What it does
+------------
+Given a C project (a single .c file or a directory with a quicktest.json),
+qnx-quicktest:
+
+  1. cross-compiles it with qcc for the QNX x86_64 target,
+  2. builds a minimal bootable QNX image (IFS) with mkifs containing
+     the test binary,
+  3. boots that image in QEMU (headless, serial console only),
+  4. captures the serial output, parses the test results, and
+  5. prints a short report and exits 0 when every test passes.
+
+The test program prints one line per test plus a summary line, e.g.:
+
+    [TEST] msg_roundtrip  ... PASS (1000 msgs, 63.73 us/msg)
+    [TEST] timer_accuracy ... PASS (slept 100 ms, measured 103 ms)
+    [RESULT] 2/2 tests passed
+
+qnx-quicktest watches the serial log for the [RESULT] line and stops
+QEMU as soon as it appears, so a passing run finishes in seconds
+instead of waiting for a timeout.
+
+Usage
+-----
+    qnx-quicktest [options] <project-dir | source.c>
+
+    qnx-quicktest sample/            # test the bundled sample project
+    qnx-quicktest mytest.c           # test a single C file
+    qnx-quicktest --timeout 180 .    # longer boot timeout (slow hosts)
+    qnx-quicktest --keep sample/     # keep the build dir for inspection
+
+Options
+-------
+    --arch ARCH       target arch (only x86_64 is supported for booting)
+    --timeout SECS    give up if no [RESULT] line appears (default 120)
+    --memory MB       RAM for the QEMU guest (default 256)
+    --qemu PATH       QEMU binary (default: first qemu-system-x86_64
+                      in PATH, else ~/workspace/qnx/qemu-local/qemu-system-x86_64)
+    --sdp PATH        QNX SDP 8.0 install dir (default: $QNX_SDP, else ~/qnx800)
+    --workdir DIR     build directory (default: a temp dir, removed after)
+    --keep            keep the build directory and print its path
+    --verbose         print the full serial log after the run
+    -h, --help        show this help
+
+Exit codes
+----------
+    0  all tests passed
+    1  one or more tests failed
+    2  cross-compile failed
+    3  boot image (mkifs) failed
+    4  QEMU boot failed or timed out before any [RESULT] line
+    5  environment problem (missing SDP, qcc, mkifs or QEMU)
+
+Requirements: QNX SDP 8.0 with a working (activated) licence, and a
+QEMU system emulator (qemu-system-x86_64). On Ubuntu:
+`sudo apt install qemu-system-x86`. No target hardware is needed.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.1.0"
+DEFAULT_TIMEOUT = 120
+DEFAULT_MEMORY = 256
+
+TEST_RE = re.compile(r"^\[TEST\]\s+(\S+)\s+\.\.\.\s+(PASS|FAIL)\s*\((.*)\)\s*$")
+RESULT_RE = re.compile(r"^\[RESULT\]\s+(\d+)/(\d+)\s+tests passed\s*$")
+
+BUILDFILE_TEMPLATE = """\
+[virtual=x86_64,multiboot] boot = {{
+    startup-x86 -D 8250
+    PATH=/proc/boot procnto-smp-instr
+}}
+
+[+script] .script = {{
+    display_msg "qnx-quicktest: QNX 8.0 booted, running tests"
+    /proc/boot/{binary}
+    display_msg "qnx-quicktest: test run finished"
+}}
+
+{binary}={binary_path}
+"""
+
+
+def die(msg, code=5):
+    print(f"qnx-quicktest: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def find_sdp(explicit):
+    """Locate the QNX SDP 8.0 install directory."""
+    # An explicit --sdp is a hard requirement, not a hint: fail loudly
+    # instead of silently falling back to another install.
+    if explicit:
+        if os.path.isfile(os.path.join(explicit, "qnxsdp-env.sh")):
+            return explicit
+        die(f"QNX SDP 8.0 not found at --sdp {explicit} "
+            "(no qnxsdp-env.sh there).")
+    candidates = []
+    if os.environ.get("QNX_SDP"):
+        candidates.append(os.environ["QNX_SDP"])
+    candidates.append(os.path.expanduser("~/qnx800"))
+    candidates.append("/opt/qnx800")
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "qnxsdp-env.sh")):
+            return cand
+    die(
+        "QNX SDP 8.0 not found. Install it, or point at it with "
+        "--sdp PATH (or the QNX_SDP environment variable)."
+    )
+
+
+def find_qemu(explicit):
+    """Locate the QEMU system emulator for x86_64."""
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        die(f"QEMU binary not found or not executable: {explicit}")
+    if os.environ.get("QNX_QUICKTEST_QEMU"):
+        p = os.environ["QNX_QUICKTEST_QEMU"]
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    found = shutil.which("qemu-system-x86_64")
+    if found:
+        return found
+    local = os.path.expanduser(
+        "~/workspace/qnx/qemu-local/qemu-system-x86_64")
+    if os.path.isfile(local) and os.access(local, os.X_OK):
+        return local
+    die(
+        "qemu-system-x86_64 not found. Install it with:\n"
+        "    sudo apt install qemu-system-x86\n"
+        "or pass its path with --qemu PATH."
+    )
+
+
+def run(cmd, cwd=None, env=None, capture=True):
+    """Run a command; return (returncode, stdout+stderr)."""
+    proc = subprocess.run(
+        cmd, cwd=cwd, env=env, capture_output=capture, text=True)
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+class Project:
+    """A test project: a directory with quicktest.json, or a .c file."""
+
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.name = "quicktest"
+        self.binary = "quicktest"
+        self.sources = []
+        self.arch = "x86_64"
+        self.timeout = None
+        if os.path.isfile(self.path):
+            if not self.path.endswith(".c"):
+                die(f"not a C source file: {self.path}")
+            self.sources = [self.path]
+            self.name = os.path.splitext(os.path.basename(self.path))[0]
+            self.binary = self.name
+            return
+        if not os.path.isdir(self.path):
+            die(f"no such file or directory: {self.path}")
+        self.name = os.path.basename(self.path)
+        cfg_path = os.path.join(self.path, "quicktest.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path) as f:
+                    cfg = json.load(f)
+            except (OSError, ValueError) as e:
+                die(f"cannot read {cfg_path}: {e}")
+            self.binary = cfg.get("binary", self.name)
+            self.sources = [
+                os.path.join(self.path, s) for s in cfg.get("sources", [])
+            ]
+            self.arch = cfg.get("arch", "x86_64")
+            self.timeout = cfg.get("timeout")
+        if not self.sources:
+            self.sources = sorted(
+                os.path.join(self.path, f)
+                for f in os.listdir(self.path) if f.endswith(".c"))
+            if self.sources:
+                self.binary = self.name
+        if not self.sources:
+            die(
+                f"no C sources found in {self.path}. Add a .c file or a "
+                "quicktest.json listing \"sources\"."
+            )
+        for s in self.sources:
+            if not os.path.isfile(s):
+                die(f"source file not found: {s}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="qnx-quicktest",
+        description="Cross-compile, boot in QEMU and test a C program "
+                    "on QNX 8.0 — in one command.",
+        epilog="Exit codes: 0 all tests pass, 1 test failure, "
+               "2 compile error, 3 image error, 4 boot/timeout, "
+               "5 environment error.")
+    parser.add_argument("project", help="project directory or a .c file")
+    parser.add_argument("--arch", default="x86_64",
+                        help="target arch (only x86_64 can boot, default)")
+    parser.add_argument("--timeout", type=int, default=None,
+                        help=f"boot timeout in seconds (default {DEFAULT_TIMEOUT})")
+    parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY,
+                        help=f"QEMU guest RAM in MB (default {DEFAULT_MEMORY})")
+    parser.add_argument("--qemu", default=None, help="QEMU binary to use")
+    parser.add_argument("--sdp", default=None, help="QNX SDP 8.0 directory")
+    parser.add_argument("--workdir", default=None,
+                        help="build directory (default: temp dir)")
+    parser.add_argument("--keep", action="store_true",
+                        help="keep the build directory")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print the full serial log after the run")
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {VERSION}")
+    args = parser.parse_args(argv)
+
+    if args.arch != "x86_64":
+        die(f"arch {args.arch!r} is not supported for booting yet; "
+            "only x86_64 works in QEMU here.")
+
+    project = Project(args.project)
+    timeout = args.timeout or project.timeout or DEFAULT_TIMEOUT
+    sdp = find_sdp(args.sdp)
+    qemu = find_qemu(args.qemu)
+
+    # Set up the QNX host environment (what qnxsdp-env.sh does).
+    env = dict(os.environ)
+    env["QNX_HOST"] = os.path.join(sdp, "host", "linux", "x86_64")
+    env["QNX_TARGET"] = os.path.join(sdp, "target", "qnx")
+    env["PATH"] = os.path.join(env["QNX_HOST"], "usr", "bin") + \
+        os.pathsep + env.get("PATH", "")
+    for tool in ("qcc", "mkifs"):
+        if not shutil.which(tool, path=env["PATH"]):
+            die(f"{tool} not found under {sdp}. Is SDP 8.0 installed there?")
+    print(f"qnx-quicktest {VERSION}: project {project.name} "
+          f"({len(project.sources)} source file(s)), arch x86_64")
+    print(f"  SDP: {sdp}")
+    print(f"  QEMU: {qemu}")
+
+    workdir = args.workdir or tempfile.mkdtemp(prefix="qnx-quicktest-")
+    os.makedirs(workdir, exist_ok=True)
+    binary_path = os.path.join(workdir, project.binary)
+    ifs_path = os.path.join(workdir, "test.ifs")
+    log_path = os.path.join(workdir, "serial.log")
+
+    # 1. Cross-compile (statically, so the IFS needs no shared libs).
+    print("[1/4] cross-compiling with qcc ...")
+    rc, out = run(
+        ["qcc", "-Vgcc_ntox86_64", "-static", "-o", binary_path]
+        + project.sources,
+        env=env)
+    if rc != 0:
+        print(out, file=sys.stderr)
+        die("cross-compile failed (qcc exited "
+            f"{rc}). See the compiler output above.", code=2)
+    print(f"      built {project.binary} "
+          f"({os.path.getsize(binary_path)} bytes, QNX x86-64 ELF)")
+
+    # 2. Build the bootable image with mkifs.
+    print("[2/4] building boot image with mkifs ...")
+    buildfile = os.path.join(workdir, "test.bld")
+    with open(buildfile, "w") as f:
+        f.write(BUILDFILE_TEMPLATE.format(
+            binary=project.binary, binary_path=binary_path))
+    rc, out = run(["mkifs", buildfile, ifs_path], cwd=workdir, env=env)
+    if rc != 0:
+        print(out, file=sys.stderr)
+        die(f"mkifs failed (exited {rc}). See the output above.", code=3)
+    print(f"      built test.ifs ({os.path.getsize(ifs_path)} bytes)")
+
+    # 3. Boot in QEMU, capture the serial console, wait for [RESULT].
+    print(f"[3/4] booting in QEMU (timeout {timeout}s) ...")
+    qemu_cmd = [
+        qemu, "-cpu", "max", "-smp", "1", "-m", str(args.memory),
+        "-display", "none", "-vga", "none", "-nic", "none",
+        "-kernel", ifs_path, "-serial", f"file:{log_path}",
+        "-monitor", "none",
+    ]
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        qemu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    result_line = None
+    try:
+        while True:
+            if proc.poll() is not None:
+                break  # QEMU exited on its own
+            if os.path.isfile(log_path):
+                with open(log_path, "rb") as f:
+                    data = f.read()
+                for raw in data.splitlines():
+                    try:
+                        line = raw.decode("utf-8", "replace")
+                    except UnicodeDecodeError:
+                        continue
+                    if RESULT_RE.match(line):
+                        result_line = line
+                        break
+                if result_line:
+                    break
+            if time.monotonic() - start > timeout:
+                break
+            time.sleep(0.5)
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    elapsed = time.monotonic() - start
+
+    if not os.path.isfile(log_path):
+        die("QEMU produced no serial output. Check the QEMU invocation "
+            "with --verbose.", code=4)
+    with open(log_path, "rb") as f:
+        serial = f.read().decode("utf-8", "replace")
+    tests = []
+    for line in serial.splitlines():
+        m = TEST_RE.match(line)
+        if m:
+            tests.append((m.group(1), m.group(2), m.group(3)))
+        m = RESULT_RE.match(line)
+        if m:
+            result_line = line
+    if result_line is None:
+        print(serial, file=sys.stderr)
+        die(
+            f"QEMU ran for {elapsed:.0f}s but no [RESULT] line appeared "
+            "(boot or test program did not finish). Full serial log above.",
+            code=4)
+
+    # 4. Report.
+    print(f"[4/4] done in {elapsed:.1f}s — serial log: {log_path}")
+    passed = sum(1 for _, s, _ in tests if s == "PASS")
+    for name, status, detail in tests:
+        print(f"  [TEST] {name:<16} ... {status} ({detail})")
+    m = RESULT_RE.match(result_line)
+    total = int(m.group(2)) if m else len(tests)
+    print(f"  [RESULT] {passed}/{total} tests passed")
+    if args.verbose:
+        print("--- full serial log ---")
+        print(serial, end="")
+        print("--- end of serial log ---")
+    if args.keep or args.workdir:
+        print(f"  build dir kept at: {workdir}")
+    elif os.path.isdir(workdir):
+        shutil.rmtree(workdir, ignore_errors=True)
+    return 0 if (tests and passed == total) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

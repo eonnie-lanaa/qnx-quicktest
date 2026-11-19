@@ -1,0 +1,7 @@
+# .gitignore for qnx-quicktest
+build/
+.quicktest-work/
+*.ifs
+*.bld
+serial.log
+__pycache__/
