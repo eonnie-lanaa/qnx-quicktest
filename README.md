@@ -66,7 +66,7 @@ Requirements:
 Then:
 
 ```sh
-git clone https://github.com/farhanstar89-glitch/qnx-quicktest.git
+git clone https://github.com/eonnie-lanaa/qnx-quicktest.git
 cd qnx-quicktest
 chmod +x qnx-quicktest
 ./qnx-quicktest sample/
