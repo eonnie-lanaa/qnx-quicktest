@@ -81,7 +81,7 @@ interpreter `/usr/lib/ldqnx-64.so.2` — a real QNX binary, built on Linux.
 ## Part 2 — Get qnx-quicktest
 
 ```sh
-git clone https://github.com/farhanstar89-glitch/qnx-quicktest.git
+git clone https://github.com/eonnie-lanaa/qnx-quicktest.git
 cd qnx-quicktest
 chmod +x qnx-quicktest
 ./qnx-quicktest --version
@@ -278,4 +278,4 @@ quicktest-sample=/path/to/quicktest-sample
   you have a minimal QNX demo image.
 
 *Built for the QNX Global Hackathon 2026 — Developer Tooling & Host Tools.
-Source: <https://github.com/farhanstar89-glitch/qnx-quicktest>*
+Source: <https://github.com/eonnie-lanaa/qnx-quicktest>*
